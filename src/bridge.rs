@@ -21,8 +21,8 @@ type ResBody = BoxBody<Bytes, BoxError>;
 const META_TTL: Duration = Duration::from_secs(60);
 const AD_CONTEXT_CHARS: usize = 1000;
 const AD_CONTEXT_BYTES: usize = 4096;
-const VISION_MAX_B64: usize = 7 * 1024 * 1024;
-const FALLBACK_VERSION: &str = "0.6.21";
+// only sent when /client-version fails, so it must stay at or above the upstream min
+const FALLBACK_VERSION: &str = "0.6.28";
 const DEFAULT_BASE_URL: &str = "https://api.freepi.ai";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -33,7 +33,6 @@ struct Config {
     credentials: PathBuf,
     auto_ad: bool,
     ad_refresh: Duration,
-    vision_model: String,
 }
 
 struct Meta {
@@ -158,123 +157,6 @@ fn ad_context(body: &Bytes) -> Option<String> {
         encoded = encode_context(&user, &assistant);
     }
     Some(encoded)
-}
-
-fn vision_error(status: StatusCode, code: &str, message: &str) -> Response<ResBody> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(json_body(&json!({ "error": { "code": code, "message": message } })))
-        .expect("static response")
-}
-
-/// Answers free-pi-cli's `look_at_image` tool with the chat model itself instead
-/// of the paid vision provider, so the image never leaves the free path.
-async fn vision(state: Arc<State>, token: String, session: String, body: Bytes) -> Response<ResBody> {
-    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-        return vision_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid JSON body");
-    };
-    let image = payload
-        .get("image_b64")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let media = payload
-        .get("media_type")
-        .and_then(Value::as_str)
-        .unwrap_or("image/png");
-    let question = payload
-        .get("question")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if image.is_empty() || question.is_empty() {
-        return vision_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "image_b64 and question are required",
-        );
-    }
-    if !matches!(media, "image/png" | "image/jpeg" | "image/webp") {
-        return vision_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "media_type must be image/png, image/jpeg or image/webp",
-        );
-    }
-    if image.len() > VISION_MAX_B64 {
-        return vision_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_request",
-            "image is larger than 5 MB",
-        );
-    }
-
-    let request = json!({
-        "model": &state.cfg.vision_model,
-        "stream": false,
-        "messages": [{
-            "role": "user",
-            "content": [
-                { "type": "text", "text": question },
-                { "type": "image_url", "image_url": { "url": format!("data:{media};base64,{image}") } },
-            ],
-        }],
-    });
-    let (version, _) = state.meta(Some(&token)).await;
-
-    for attempt in 0..2 {
-        let sent = state
-            .http
-            .post(format!("{}/v1/chat/completions", state.cfg.base_url))
-            .bearer_auth(&token)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("x-client-version", version.as_str())
-            .header("x-session-id", session.as_str())
-            .header("x-turn-id", uuid::Uuid::new_v4().to_string())
-            .json(&request)
-            .timeout(Duration::from_secs(90))
-            .send()
-            .await;
-        let Ok(upstream) = sent else {
-            return vision_error(StatusCode::BAD_GATEWAY, "upstream_error", "upstream unreachable");
-        };
-        let (status, headers, bytes) = match read_upstream(upstream).await {
-            Ok(parts) => parts,
-            Err(_) => {
-                return vision_error(StatusCode::BAD_GATEWAY, "upstream_error", "upstream body failed")
-            }
-        };
-
-        if attempt == 0
-            && status == StatusCode::FORBIDDEN
-            && state.cfg.auto_ad
-            && String::from_utf8_lossy(&bytes).contains("ads_required")
-        {
-            state
-                .report_ad_throttled(&token, &session, Duration::from_secs(10), "user_message", None)
-                .await;
-            continue;
-        }
-        if !status.is_success() {
-            return buffered_response(status, &headers, bytes);
-        }
-
-        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let text = value
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if text.is_empty() {
-            return vision_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                "the vision model returned no answer",
-            );
-        }
-        return json_ok(&json!({ "text": text, "model": value.get("model") }));
-    }
-    vision_error(StatusCode::BAD_GATEWAY, "upstream_error", "vision retry failed")
 }
 
 fn with_response_model(bytes: Bytes, model: &str) -> Bytes {
@@ -710,7 +592,7 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
             "service": "freepi-bridge",
             "version": VERSION,
             "status": "ok",
-            "endpoints": ["/v1/models", "/v1/chat/completions", "/tools/vision", "/ads/next", "/ads/impression", "/health"],
+            "endpoints": ["/v1/models", "/v1/chat/completions", "/ads/next", "/ads/impression", "/health"],
         })));
     }
 
@@ -741,21 +623,6 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
         let token = state.token();
         let (_, models) = state.meta(token.as_deref()).await;
         return Ok(json_ok(&json!({ "object": "list", "data": models })));
-    }
-
-    if method == Method::POST && path == "/tools/vision" {
-        let Some(token) = state.token_for(&req) else {
-            return Ok(json_error(
-                StatusCode::UNAUTHORIZED,
-                "Missing FreePi token. Set FREEPI_TOKEN, or run `npx free-pi-cli@latest` once to sign in.",
-                "auth_error",
-            ));
-        };
-        let session = header_str(&req, "x-session-id")
-            .map(str::to_string)
-            .unwrap_or_else(|| state.session.clone());
-        let body = req.into_body().collect().await?.to_bytes();
-        return Ok(vision(state, token, session, body).await);
     }
 
     if method == Method::POST && (path == "/v1/chat/completions" || path == "/chat/completions") {
@@ -974,8 +841,6 @@ pub(crate) fn build_state() -> State {
         bridge_key: env_nonempty("BRIDGE_API_KEY"),
         credentials: credentials_path(),
         auto_ad: crate::config::flag("FREEPI_AUTO_AD"),
-        vision_model: env_nonempty("FREEPI_VISION_MODEL")
-            .unwrap_or_else(|| "deepseek-v4.1-flash".to_string()),
         ad_refresh: env_nonempty("FREEPI_AD_REFRESH_SECS")
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|secs| *secs >= 30)
@@ -1208,7 +1073,6 @@ mod tests {
                 credentials: PathBuf::from("/nonexistent"),
                 auto_ad,
                 ad_refresh: Duration::from_secs(600),
-                vision_model: "deepseek-v4.1-flash".to_string(),
             },
             http: test_client(),
             meta: Mutex::new(None),
@@ -1521,51 +1385,6 @@ mod tests {
         );
         let encoded = ad_context(&body).expect("long context built");
         assert!(encoded.len() <= AD_CONTEXT_BYTES);
-    }
-
-    #[tokio::test]
-    async fn vision_tool_asks_the_chat_model() {
-        let (base, captured) = spawn_bridge().await;
-        let client = test_client();
-
-        let res = client
-            .post(format!("{base}/tools/vision"))
-            .bearer_auth("bridge-secret")
-            .json(&json!({
-                "image_b64": "aGVsbG8=",
-                "media_type": "image/png",
-                "question": "What is this?"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), 200);
-        let payload: Value = res.json().await.unwrap();
-        assert_eq!(payload["text"], "pong");
-
-        let bodies = captured.bodies.lock().unwrap();
-        let forwarded = bodies
-            .iter()
-            .find(|body| body.contains("image_url"))
-            .expect("image forwarded as a content part");
-        assert!(forwarded.contains("\"model\":\"deepseek-v4.1-flash\""));
-        assert!(forwarded.contains("data:image/png;base64,aGVsbG8="));
-        assert!(forwarded.contains("What is this?"));
-
-        let bad = client
-            .post(format!("{base}/tools/vision"))
-            .bearer_auth("bridge-secret")
-            .json(&json!({
-                "image_b64": "aGVsbG8=",
-                "media_type": "image/gif",
-                "question": "What is this?"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad.status(), 400);
-        let body: Value = bad.json().await.unwrap();
-        assert_eq!(body["error"]["code"], "invalid_request");
     }
 
     #[tokio::test]

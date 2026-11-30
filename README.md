@@ -230,17 +230,17 @@ Installed with `--system` or `PREFIX`? Delete the binary from there instead.
 | `429 concurrent` | the account serves one request at a time and the bridge waited `FREEPI_QUEUE_WAIT_SECS` without getting the slot; another client keeps holding it, so raise the wait or give the second agent its own account |
 | `429 hourly_ceiling` | hourly cap reached, wait for the reset. Ads cannot be skipped, and the cap is per account |
 | `429 premium_allowance` | premium quota spent; switch to a model that reports `"free": true` in `freepi-bridge models --json`, since an id ending in `-flash` does not make a model free |
+| `image_input_not_allowed` | the request carried an image part and the free path takes text only. Send text, or drop the image from the model's `input` capabilities in the client config |
+| `reward_required` | that model is reward-only; pick another one from `freepi-bridge models --json` |
+| `context_ceiling` | the conversation is past the model's context limit; compact the session or start a new one |
+| `daily_cap`, `rolling_cap`, `global_cap` | free credits or the shared daily budget is spent; wait for the refill or retry after `Retry-After` |
+| `upgrade_required` | upstream raised its minimum client version; the bridge follows `/client-version`, so restart it (`freepi-bridge restart`) and retry |
 | anything else | `freepi-bridge doctor`, then `freepi-bridge logs` |
 
 ## Endpoints
 
-`GET /v1/models` · `POST /v1/chat/completions` (SSE streaming) · `POST /tools/vision` ·
+`GET /v1/models` · `POST /v1/chat/completions` (SSE streaming) ·
 `GET /ads` · `GET /health`
-
-`POST /tools/vision` answers free-pi-cli's `look_at_image` body
-(`{image_b64, media_type, question}`) by sending the image to the chat model
-itself (`FREEPI_VISION_MODEL`, default `deepseek-v4.1-flash`) instead of the
-paid vision provider, and returns `{"text": …}`.
 
 ## Development
 

@@ -219,6 +219,11 @@ Diinstal dengan `--system` atau `PREFIX`? Hapus binary dari lokasi tersebut.
 | `429 concurrent` | akun hanya melayani satu request sekaligus dan bridge sudah menunggu `FREEPI_QUEUE_WAIT_SECS` tanpa dapat slot; klien lain terus memegangnya, jadi naikkan jeda tunggu atau beri agent kedua akun sendiri |
 | `429 hourly_ceiling` | batas per jam tercapai, tunggu reset. Iklan tidak bisa dilewati, dan batasnya per akun |
 | `429 premium_allowance` | kuota premium habis; pindah ke model yang melaporkan `"free": true` di `freepi-bridge models --json`, karena akhiran `-flash` tidak membuat model jadi gratis |
+| `image_input_not_allowed` | request membawa bagian gambar padahal jalur gratis hanya menerima teks. Kirim teks, atau hapus `image` dari capability `input` model di config klien |
+| `reward_required` | model itu hanya untuk pemegang reward; pilih model lain dari `freepi-bridge models --json` |
+| `context_ceiling` | percakapan melewati batas konteks model; ringkas sesi atau mulai sesi baru |
+| `daily_cap`, `rolling_cap`, `global_cap` | kredit gratis atau anggaran harian bersama habis; tunggu refill atau ulangi setelah `Retry-After` |
+| `upgrade_required` | upstream menaikkan versi klien minimum; bridge mengikuti `/client-version`, jadi restart (`freepi-bridge restart`) lalu ulangi |
 | lainnya | jalankan `freepi-bridge doctor`, lalu `freepi-bridge logs` |
 
 ## Endpoint
