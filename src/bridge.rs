@@ -24,9 +24,13 @@ const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(180);
 const AD_CONTEXT_CHARS: usize = 1000;
 const AD_CONTEXT_BYTES: usize = 4096;
 // only sent when /client-version fails, so it must stay at or above the upstream min
-const FALLBACK_VERSION: &str = "0.6.28";
+const FALLBACK_VERSION: &str = "0.6.45";
 const DEFAULT_BASE_URL: &str = "https://api.freepi.ai";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn is_stale_cached_version(version: &str) -> bool {
+    crate::update::is_newer(version, FALLBACK_VERSION)
+}
 
 struct Config {
     base_url: String,
@@ -208,7 +212,7 @@ impl State {
     async fn meta(&self, token: Option<&str>) -> (String, Vec<Value>) {
         let mut guard = self.meta.lock().await;
         if let Some(cached) = guard.as_ref() {
-            if Instant::now() < cached.expires {
+            if Instant::now() < cached.expires && !is_stale_cached_version(&cached.version) {
                 return (cached.version.clone(), cached.models.clone());
             }
         }
@@ -275,6 +279,9 @@ impl State {
         }
 
         if let Some(cached) = guard.as_ref() {
+            if is_stale_cached_version(&cached.version) {
+                return (FALLBACK_VERSION.to_string(), cached.models.clone());
+            }
             return (cached.version.clone(), cached.models.clone());
         }
         (FALLBACK_VERSION.to_string(), Vec::new())
@@ -303,6 +310,7 @@ impl State {
             .header("x-client-arch", std::env::consts::ARCH)
             .header("x-client-timezone", timezone)
             .header("x-client-locale", "en-US")
+            .header("x-ad-layout", "2")
             .header("x-ad-trigger", trigger)
             .timeout(Duration::from_secs(5));
         if let Some(context) = context {
@@ -500,16 +508,7 @@ fn html_page(body: &'static str) -> Response<ResBody> {
 
 async fn passthrough(upstream: reqwest::Response) -> Result<Response<ResBody>, BoxError> {
     let status = upstream.status();
-    let content_type = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let retry_after = upstream
-        .headers()
-        .get(header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let (content_type, retry_after, notice) = response_headers(upstream.headers());
     let bytes = upstream.bytes().await?;
 
     let mut builder = Response::builder().status(status);
@@ -519,10 +518,15 @@ async fn passthrough(upstream: reqwest::Response) -> Result<Response<ResBody>, B
     if let Some(value) = retry_after {
         builder = builder.header(header::RETRY_AFTER, value);
     }
+    if let Some(value) = notice {
+        builder = builder.header("x-freepi-notice", value);
+    }
     Ok(builder.body(full(bytes))?)
 }
 
-fn response_headers(headers: &reqwest::header::HeaderMap) -> (Option<String>, Option<String>) {
+fn response_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> (Option<String>, Option<String>, Option<String>) {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -531,7 +535,11 @@ fn response_headers(headers: &reqwest::header::HeaderMap) -> (Option<String>, Op
         .get(header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    (content_type, retry_after)
+    let notice = headers
+        .get("x-freepi-notice")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (content_type, retry_after, notice)
 }
 
 async fn read_upstream(
@@ -580,13 +588,16 @@ where
 }
 
 fn buffered_response(status: StatusCode, headers: &reqwest::header::HeaderMap, bytes: Bytes) -> Response<ResBody> {
-    let (content_type, retry_after) = response_headers(headers);
+    let (content_type, retry_after, notice) = response_headers(headers);
     let mut builder = Response::builder().status(status);
     if let Some(value) = content_type {
         builder = builder.header(header::CONTENT_TYPE, value);
     }
     if let Some(value) = retry_after {
         builder = builder.header(header::RETRY_AFTER, value);
+    }
+    if let Some(value) = notice {
+        builder = builder.header("x-freepi-notice", value);
     }
     builder.body(full(bytes)).expect("response")
 }
@@ -610,13 +621,16 @@ fn streaming_response(
     hold: Option<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
     let status = upstream.status();
-    let (content_type, retry_after) = response_headers(upstream.headers());
+    let (content_type, retry_after, notice) = response_headers(upstream.headers());
     let mut builder = Response::builder().status(status);
     if let Some(value) = content_type {
         builder = builder.header(header::CONTENT_TYPE, value);
     }
     if let Some(value) = retry_after {
         builder = builder.header(header::RETRY_AFTER, value);
+    }
+    if let Some(value) = notice {
+        builder = builder.header("x-freepi-notice", value);
     }
     let stream = upstream
         .bytes_stream()
@@ -873,6 +887,7 @@ async fn handle_ads_next(
         .header("x-client-arch", std::env::consts::ARCH)
         .header("x-client-timezone", timezone)
         .header("x-client-locale", "en-US")
+        .header("x-ad-layout", "2")
         .timeout(Duration::from_secs(5))
         .send()
         .await?;
@@ -1100,11 +1115,12 @@ mod tests {
     struct Captured {
         requests: StdMutex<Vec<(String, String, String, String, String)>>,
         bodies: StdMutex<Vec<String>>,
-        ad_headers: StdMutex<Vec<(String, String)>>,
+        ad_headers: StdMutex<Vec<(String, String, String)>>, 
         gate: std::sync::atomic::AtomicBool,
         sessions_full: std::sync::atomic::AtomicBool,
         capacity: std::sync::atomic::AtomicBool,
         overloaded_once: std::sync::atomic::AtomicBool,
+        notice: std::sync::atomic::AtomicBool,
         ads_down: std::sync::atomic::AtomicBool,
     }
 
@@ -1129,6 +1145,7 @@ mod tests {
                         let ad_headers = (
                             header_str(&req, "x-ad-trigger").unwrap_or_default().to_string(),
                             header_str(&req, "x-ad-context").unwrap_or_default().to_string(),
+                            header_str(&req, "x-ad-layout").unwrap_or_default().to_string(),
                         );
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         state.requests.lock().unwrap().push(headers);
@@ -1143,8 +1160,8 @@ mod tests {
 
                         let response = match path.as_str() {
                             "/client-version" => json_ok(&json!({
-                                "min": "0.6.19",
-                                "latest": "0.6.25",
+                                "min": "0.6.28",
+                                "latest": "0.6.45",
                                 "default_model": "mock-b",
                                 "models": [{ "id": "mock-a" }, { "id": "mock-b" }],
                             })),
@@ -1180,14 +1197,32 @@ mod tests {
                                 } else if gated {
                                     json_error(StatusCode::FORBIDDEN, "ads_required", "free_pi_error")
                                 } else if String::from_utf8_lossy(&body).contains("\"stream\":true") {
-                                    Response::builder()
-                                        .header(header::CONTENT_TYPE, "text/event-stream")
+                                    let mut response = Response::builder()
+                                        .header(header::CONTENT_TYPE, "text/event-stream");
+                                    if state.notice.load(std::sync::atomic::Ordering::SeqCst) {
+                                        response = response.header(
+                                            "x-freepi-notice",
+                                            "No capacity for mock-a. Switched you to mock-b.",
+                                        );
+                                    }
+                                    response
                                         .body(full(Bytes::from_static(
                                             b"data: {\"choices\":[{\"delta\":{\"content\":\"pong\"}}]}\n\ndata: [DONE]\n\n",
                                         )))
                                         .unwrap()
                                 } else {
-                                    json_ok(&json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }))
+                                    let mut response = json_ok(&json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }));
+                                    if state.notice.load(std::sync::atomic::Ordering::SeqCst) {
+                                        *response.headers_mut() = {
+                                            let mut headers = response.headers().clone();
+                                            headers.insert(
+                                                "x-freepi-notice",
+                                                "No capacity for mock-a. Switched you to mock-b.".parse().unwrap(),
+                                            );
+                                            headers
+                                        };
+                                    }
+                                    response
                                 }
                             }
                             "/ads/next" => {
@@ -1328,6 +1363,15 @@ mod tests {
         assert_eq!(free.status(), 200);
     }
 
+    #[test]
+    fn stale_cached_version_is_detected() {
+        assert!(is_stale_cached_version("0.6.21"));
+        assert!(is_stale_cached_version("0.6.27"));
+        assert!(is_stale_cached_version("0.6.28"));
+        assert!(!is_stale_cached_version("0.6.45"));
+        assert!(!is_stale_cached_version("0.6.99"));
+    }
+
     #[tokio::test]
     async fn models_and_chat_headers() {
         let (base, captured) = spawn_bridge().await;
@@ -1377,7 +1421,7 @@ mod tests {
             .find(|(path, _, _, _, _)| path == "/v1/chat/completions")
             .expect("chat request reached upstream");
         assert_eq!(chat_call.1, "Bearer eyJ-upstream");
-        assert_eq!(chat_call.2, "0.6.25");
+        assert_eq!(chat_call.2, "0.6.45");
         assert_eq!(chat_call.3, "session-fixed");
         assert!(!chat_call.4.is_empty(), "completion must carry x-turn-id");
     }
@@ -1495,6 +1539,7 @@ mod tests {
             .expect("impression posted");
         let ad_headers = captured.ad_headers.lock().unwrap();
         assert_eq!(ad_headers[0].0, "user_message", "ad carries the turn trigger");
+        assert_eq!(ad_headers[0].2, "2", "ad request declares layout 2, or later completions are rejected");
         let context = URL_SAFE_NO_PAD
             .decode(&ad_headers[0].1)
             .expect("ad context is base64url");
@@ -1616,6 +1661,9 @@ mod tests {
         captured
             .capacity
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        captured
+            .notice
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let client = test_client();
 
         let chat = client
@@ -1626,6 +1674,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chat.status(), 200, "fallback model answers when mock-a is full");
+        assert_eq!(
+            chat.headers().get("x-freepi-notice").map(|value| value.to_str().unwrap()),
+            Some("No capacity for mock-a. Switched you to mock-b."),
+            "the upstream notice reaches the client"
+        );
         let payload: Value = chat.json().await.unwrap();
         assert_eq!(payload["model"], "mock-a", "the reply still names the model the client asked for");
 
@@ -1642,6 +1695,28 @@ mod tests {
         assert!(
             completions[1].contains("\"mock-b\""),
             "retry asks for the server's default model"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_notice_reaches_the_client_on_the_streaming_path() {
+        let (base, captured) = spawn_bridge().await;
+        captured
+            .notice
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let client = test_client();
+
+        let chat = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("bridge-secret")
+            .json(&json!({ "model": "mock-a", "stream": true, "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), 200);
+        assert_eq!(
+            chat.headers().get("x-freepi-notice").map(|value| value.to_str().unwrap()),
+            Some("No capacity for mock-a. Switched you to mock-b.")
         );
     }
 
