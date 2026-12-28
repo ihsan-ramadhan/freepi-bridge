@@ -73,13 +73,20 @@ pub(crate) fn unit_file(exe: &Path, host: &str, port: u16, insecure: bool) -> St
          Description=freepi-bridge, OpenAI-compatible bridge for FreePi\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         # Bound the restart loop. The systemd defaults (5 starts within 10s)\n\
+         # never trip with RestartSec=3, so a port still held by a previous\n\
+         # instance, or any crash, retries forever instead of giving up.\n\
+         StartLimitIntervalSec=120\n\
+         StartLimitBurst=5\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={}\n\
          Environment=FREEPI_BRIDGE_NO_AUTO_UPDATE=1\n\
          Restart=always\n\
-         RestartSec=3\n\
+         # Long enough for a dying instance to release the port, and wide\n\
+         # enough that 5 attempts span 25s inside the 120s window above.\n\
+         RestartSec=5\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -416,6 +423,32 @@ mod tests {
         assert!(unit.contains("Restart=always"));
         assert!(unit.contains("FREEPI_BRIDGE_NO_AUTO_UPDATE=1"));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit_bounds_the_restart_loop() {
+        let unit = unit_file(Path::new("/home/u/.local/bin/freepi-bridge"), "127.0.0.1", 8787, false);
+        assert!(unit.contains("StartLimitIntervalSec=120"));
+        assert!(unit.contains("StartLimitBurst=5"));
+
+        let restart_sec: u64 = unit
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("RestartSec="))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("RestartSec is set in the unit");
+
+        // systemd's default window is 10s. With 3 attempts inside it the
+        // default burst of 5 never trips, so windows must outlast the attempts.
+        let interval_sec: u64 = unit
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("StartLimitIntervalSec="))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("StartLimitIntervalSec is set in the unit");
+        assert!(
+            interval_sec > restart_sec * 5,
+            "the restart window must be wider than RestartSec * StartLimitBurst"
+        );
     }
 
     #[cfg(target_os = "macos")]
